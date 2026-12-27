@@ -1,0 +1,7 @@
+{
+	"required": true,
+	"package": "fr.smp.bountystatus.mixin",
+	"compatibilityLevel": "JAVA_21",
+	"client": ["HandledScreenMixin", "ClientCommandSourceMixin"],
+	"injectors": { "defaultRequire": 1 }
+}

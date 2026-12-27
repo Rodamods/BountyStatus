@@ -1,0 +1,16 @@
+BOUNTY STATUS - mod Fabric pour Minecraft 1.21.11
+
+COMPILER
+1. Installer le JDK 21 (par exemple depuis https://adoptium.net).
+2. Extraire ce dossier.
+3. Windows : ouvrir un terminal dans le dossier et taper   gradlew.bat build
+   Mac/Linux :   sh gradlew build
+   La premiere fois, le telechargement peut prendre plusieurs minutes.
+4. Le mod est dans build/libs/bountystatus-1.0.0.jar
+
+INSTALLER
+Copier ce .jar dans le dossier "mods" de Minecraft, avec Fabric API (1.21.11).
+
+COULEURS
+Vert : connecte.  Rouge : non propose par /msg.  Gris : inconnu ou en cours.
+Environ 5 tetes par seconde. Chaque reponse est gardee 1 minute.
