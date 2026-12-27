@@ -1,5 +1,6 @@
 package fr.smp.bountystatus;
 
+import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.suggestion.Suggestion;
 import com.mojang.brigadier.suggestion.Suggestions;
 import net.fabricmc.api.ClientModInitializer;
@@ -7,10 +8,11 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.ingame.HandledScreen;
+import net.minecraft.client.network.PlayerListEntry;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.Items;
-import net.minecraft.network.packet.c2s.play.RequestCommandCompletionsC2SPacket;
 import net.minecraft.screen.slot.Slot;
+import net.minecraft.text.Text;
 
 import java.util.HashMap;
 import java.util.Locale;
@@ -27,8 +29,7 @@ public class BountyStatus implements ClientModInitializer {
 	private record Result(boolean online, long time) {}
 
 	private static final Map<String, Result> CACHE = new HashMap<>();
-	private static int nextId = -1000;          // negatif : ne se melange pas avec le chat
-	private static int pendingId;
+	private static int debugLeft = 3;           // nombre de reponses affichees dans le chat
 	private static String pendingName;          // null = aucune demande en cours
 	private static long pendingSince;
 	private static int cooldown;
@@ -69,6 +70,7 @@ public class BountyStatus implements ClientModInitializer {
 			CACHE.clear();
 			pendingName = null;
 			methodWorks = false;
+			debugLeft = 3;
 		}
 		if (connection == null || client.player == null) return;
 		if (cooldown > 0) cooldown--;
@@ -76,6 +78,7 @@ public class BountyStatus implements ClientModInitializer {
 		long now = System.currentTimeMillis();
 		if (pendingName != null) {
 			if (now - pendingSince < TIMEOUT_MS) return;
+			debug(client, pendingName + " : aucune reponse du serveur");
 			pendingName = null;                                  // pas de reponse : reste gris
 		}
 		if (cooldown > 0 || !(client.currentScreen instanceof HandledScreen<?> screen) || !isBountyScreen(screen)) return;
@@ -87,6 +90,11 @@ public class BountyStatus implements ClientModInitializer {
 				CACHE.put(name.toLowerCase(Locale.ROOT), new Result(true, now));   // toi : forcement connecte
 				continue;
 			}
+			if (inTabList(client, name)) {                       // deja connu du jeu : connecte
+				methodWorks = true;
+				CACHE.put(name.toLowerCase(Locale.ROOT), new Result(true, now));
+				continue;
+			}
 			Result result = CACHE.get(name.toLowerCase(Locale.ROOT));
 			if (result == null || now - result.time() > CACHE_MS) {
 				request(client, name, now);
@@ -95,32 +103,52 @@ public class BountyStatus implements ClientModInitializer {
 		}
 	}
 
-	private static void request(MinecraftClient client, String name, long now) {
-		pendingName = name;
-		pendingId = nextId--;
-		pendingSince = now;
-		cooldown = TICKS_BETWEEN_REQUESTS;
-		// On enleve la derniere lettre : le serveur doit proposer le pseudo complet
-		String prefix = name.substring(0, name.length() - 1);
-		client.getNetworkHandler().sendPacket(new RequestCommandCompletionsC2SPacket(pendingId, "/msg " + prefix));
+	private static boolean inTabList(MinecraftClient client, String name) {
+		for (PlayerListEntry entry : client.getNetworkHandler().getPlayerList()) {
+			if (entry.getProfile().name().equalsIgnoreCase(name)) return true;
+		}
+		return false;
 	}
 
-	/** Renvoie true si la reponse repondait a une demande du mod. */
-	public static boolean onSuggestions(int id, Suggestions suggestions) {
-		if (id > -1000) return false;
-		if (pendingName == null || id != pendingId) return true;   // reponse arrivee trop tard
+	/** Demande les propositions exactement comme le fait le chat quand tu tapes /msg. */
+	private static void request(MinecraftClient client, String name, long now) {
+		pendingName = name;
+		pendingSince = now;
+		cooldown = TICKS_BETWEEN_REQUESTS;
+		// On enleve la derniere lettre : le pseudo complet doit etre propose
+		StringReader reader = new StringReader("/msg " + name.substring(0, name.length() - 1));
+		reader.skip();                                           // saute le "/"
+		var handler = client.getNetworkHandler();
+		var dispatcher = handler.getCommandDispatcher();
+		var parsed = dispatcher.parse(reader, handler.getCommandSource());
+		dispatcher.getCompletionSuggestions(parsed).thenAccept(
+				suggestions -> client.execute(() -> receive(client, name, suggestions)));
+	}
 
+	private static void receive(MinecraftClient client, String name, Suggestions suggestions) {
+		if (!name.equals(pendingName)) return;                   // reponse arrivee trop tard
 		boolean found = false;
 		for (Suggestion suggestion : suggestions.getList()) {
-			if (suggestion.getText().equalsIgnoreCase(pendingName)) {
+			if (suggestion.getText().equalsIgnoreCase(name)) {
 				found = true;
 				break;
 			}
 		}
+		debug(client, name + " : " + suggestions.getList().size() + " proposition(s), trouve = " + found);
 		// Rouge seulement apres au moins un pseudo trouve : prouve que /msg repond bien
 		if (found) methodWorks = true;
-		CACHE.put(pendingName.toLowerCase(Locale.ROOT), new Result(found, System.currentTimeMillis()));
+		CACHE.put(name.toLowerCase(Locale.ROOT), new Result(found, System.currentTimeMillis()));
 		pendingName = null;
-		return true;
+	}
+
+	private static void debug(MinecraftClient client, String message) {
+		if (debugLeft <= 0 || client.player == null) return;
+		debugLeft--;
+		client.player.sendMessage(Text.literal("[BountyStatus] " + message), false);
+	}
+
+	/** Ancien mixin, plus utilise. */
+	public static boolean onSuggestions(int id, Suggestions suggestions) {
+		return false;
 	}
 }
