@@ -22,19 +22,23 @@ import java.util.regex.Pattern;
 public class BountyStatus implements ClientModInitializer {
 	private static final int TICKS_BETWEEN_REQUESTS = 4;   // 5 demandes par seconde au maximum
 	private static final long CACHE_MS = 60_000;
-	private static final long TIMEOUT_MS = 3_000;
+	private static final long TIMEOUT_MS = 6_000;
 	// Pseudo Java, ou pseudo Bedrock commencant par un point
 	private static final Pattern NAME = Pattern.compile("\\.?[A-Za-z0-9_]{3,16}");
 
 	private record Result(boolean online, long time) {}
 
 	private static final Map<String, Result> CACHE = new HashMap<>();
-	private static int debugLeft = 3;           // nombre de reponses affichees dans le chat
+	private static final java.util.Set<String> UNKNOWN = new java.util.HashSet<>();   // sans reponse : reste gris
+	private static int debugLeft = 6;           // nombre de reponses affichees dans le chat
 	private static String pendingName;          // null = aucune demande en cours
 	private static long pendingSince;
 	private static int cooldown;
 	private static boolean methodWorks;         // vrai des que /msg a propose au moins un pseudo
 	private static Object connection;
+	private static String pendingInput;         // texte envoye au serveur
+	private static int responses;               // reponses de completion recues du serveur
+	private static final java.util.Set<String> RETRY = new java.util.HashSet<>();   // a redemander avec plus de lettres
 
 	@Override
 	public void onInitializeClient() {
@@ -60,7 +64,7 @@ public class BountyStatus implements ClientModInitializer {
 		if (name == null) return 0;
 		Result result = CACHE.get(name.toLowerCase(Locale.ROOT));
 		if (name.equalsIgnoreCase(MinecraftClient.getInstance().getSession().getUsername())) return 0xB000C800;
-		if (result == null || !methodWorks) return 0x80808080;   // gris : inconnu
+		if (result == null || !methodWorks || UNKNOWN.contains(name.toLowerCase(Locale.ROOT))) return 0x80808080;   // gris : inconnu
 		return result.online() ? 0xB000C800 : 0xB0D00000;        // vert / rouge
 	}
 
@@ -68,9 +72,11 @@ public class BountyStatus implements ClientModInitializer {
 		if (client.getNetworkHandler() != connection) {          // changement de serveur
 			connection = client.getNetworkHandler();
 			CACHE.clear();
+			UNKNOWN.clear();
 			pendingName = null;
 			methodWorks = false;
-			debugLeft = 3;
+			debugLeft = 6;
+			RETRY.clear();
 		}
 		if (connection == null || client.player == null) return;
 		if (cooldown > 0) cooldown--;
@@ -78,7 +84,9 @@ public class BountyStatus implements ClientModInitializer {
 		long now = System.currentTimeMillis();
 		if (pendingName != null) {
 			if (now - pendingSince < TIMEOUT_MS) return;
-			debug(client, pendingName + " : aucune reponse du serveur");
+			debug(client, pendingName + " : pas de reponse a '" + pendingInput + "' (reponses recues : " + responses + ")");
+			CACHE.put(pendingName.toLowerCase(Locale.ROOT), new Result(false, now - CACHE_MS / 2));   // passe au suivant
+			UNKNOWN.add(pendingName.toLowerCase(Locale.ROOT));
 			pendingName = null;                                  // pas de reponse : reste gris
 		}
 		if (cooldown > 0 || !(client.currentScreen instanceof HandledScreen<?> screen) || !isBountyScreen(screen)) return;
@@ -115,8 +123,11 @@ public class BountyStatus implements ClientModInitializer {
 		pendingName = name;
 		pendingSince = now;
 		cooldown = TICKS_BETWEEN_REQUESTS;
-		// On enleve la derniere lettre : le pseudo complet doit etre propose
-		StringReader reader = new StringReader("/msg " + name.substring(0, name.length() - 1));
+		// D'abord 3 lettres (comme quand tu tapes), puis tout sauf la derniere si besoin
+		int letters = (name.startsWith(".") ? 1 : 0) + 3;
+		if (RETRY.contains(name.toLowerCase(Locale.ROOT))) letters = name.length() - 1;
+		pendingInput = "/msg " + name.substring(0, Math.min(letters, name.length() - 1));
+		StringReader reader = new StringReader(pendingInput);
 		reader.skip();                                           // saute le "/"
 		var handler = client.getNetworkHandler();
 		var dispatcher = handler.getCommandDispatcher();
@@ -127,17 +138,31 @@ public class BountyStatus implements ClientModInitializer {
 
 	private static void receive(MinecraftClient client, String name, Suggestions suggestions) {
 		if (!name.equals(pendingName)) return;                   // reponse arrivee trop tard
+		long now = System.currentTimeMillis();
 		boolean found = false;
+		StringBuilder sample = new StringBuilder();
+		int shown = 0;
 		for (Suggestion suggestion : suggestions.getList()) {
-			if (suggestion.getText().equalsIgnoreCase(name)) {
-				found = true;
-				break;
-			}
+			String online = suggestion.getText().trim();
+			if (shown++ < 3) sample.append(' ').append(online);
+			if (!NAME.matcher(online).matches()) continue;
+			// Chaque pseudo propose est connecte : on le retient, meme pour d'autres tetes
+			CACHE.put(online.toLowerCase(Locale.ROOT), new Result(true, now));
+			UNKNOWN.remove(online.toLowerCase(Locale.ROOT));
+			if (online.equalsIgnoreCase(name)) found = true;
 		}
-		debug(client, name + " : " + suggestions.getList().size() + " proposition(s), trouve = " + found);
-		// Rouge seulement apres au moins un pseudo trouve : prouve que /msg repond bien
-		if (found) methodWorks = true;
-		CACHE.put(name.toLowerCase(Locale.ROOT), new Result(found, System.currentTimeMillis()));
+		debug(client, "'" + pendingInput + "' en " + (now - pendingSince) + " ms : "
+				+ suggestions.getList().size() + " proposition(s)" + sample);
+		String key = name.toLowerCase(Locale.ROOT);
+		if (found) {
+			methodWorks = true;
+			UNKNOWN.remove(key);
+		} else if (!RETRY.contains(key) && pendingInput.length() - 5 < name.length() - 1) {
+			RETRY.add(key);                                      // liste peut-etre coupee : on precise
+		} else {
+			CACHE.put(key, new Result(false, now));
+			UNKNOWN.remove(key);
+		}
 		pendingName = null;
 	}
 
@@ -147,8 +172,9 @@ public class BountyStatus implements ClientModInitializer {
 		client.player.sendMessage(Text.literal("[BountyStatus] " + message), false);
 	}
 
-	/** Ancien mixin, plus utilise. */
+	/** Appele par le mixin a chaque reponse du serveur, pour le diagnostic. */
 	public static boolean onSuggestions(int id, Suggestions suggestions) {
+		responses++;
 		return false;
 	}
 }
